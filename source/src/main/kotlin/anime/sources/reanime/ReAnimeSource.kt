@@ -47,8 +47,8 @@ class ReAnimeSource : SourceExtension {
     override suspend fun servers(episode: Episode): List<Server> {
         val titles = episode.anime.titles
         val targets = TitleMatcher.targets(titles.romaji, titles.english, titles.native, titles.synonyms)
-        val base = pickBase() ?: return emptyList()
-        for (animeId in findAnimeIds(base, episode, targets)) {
+        val (base, ids) = findBaseAndIds(episode, targets) ?: return emptyList()
+        for (animeId in ids) {
             val detail = fetchDetail(base, animeId) ?: continue
             val list = fetchFlixServers(base, detail, episode.number)
             if (list.isEmpty()) continue
@@ -95,9 +95,8 @@ class ReAnimeSource : SourceExtension {
         val streamUrl = streamResult.string("stream") ?: throw SourceException.SourceDown("No stream URL")
         val payload = (streamResult["context"] as? JsonObject)?.string("w_payload") ?: throw SourceException.SourceDown("No stream payload")
         val playable = if (FlixUrls.isMasterPlaylist(streamUrl)) FlixUrls.wrapInDecApi(streamUrl, payload) else streamUrl
-        val height = masterHeight(playable)
         return Stream(
-            qualities = listOf(Quality(height = height, url = playable, format = StreamFormat.Hls)),
+            qualities = listOf(Quality(height = DEFAULT_HEIGHT, url = playable, format = StreamFormat.Hls)),
             subtitles = subtitles,
             headers = flixHeaders(),
             mediaLoader = FlixLoader(mask, payload),
@@ -106,45 +105,46 @@ class ReAnimeSource : SourceExtension {
 
     // ============================== Search ==============================
 
-    private suspend fun pickBase(): String? {
-        for (base in MIRRORS) {
-            val res = runCatching { get("$base/api/v1/search?q=a&limit=1&offset=0", apiHeaders(base, "$base/search")) }.getOrNull() ?: continue
-            if (res.status in 200..299) return base
-        }
-        return null
-    }
-
-    private suspend fun findAnimeIds(
-        base: String,
+    /**
+     * The first mirror that answers and the anime ids it matched, best first: an exact AniList id match, then
+     * title scores. Tries the next mirror only when one doesn't answer.
+     */
+    private suspend fun findBaseAndIds(
         episode: Episode,
         targets: List<String>,
-    ): List<String> {
+    ): Pair<String, List<String>>? {
         val titles = episode.anime.titles
         val queries = TitleMatcher.queries(titles.romaji, titles.english, titles.synonyms)
         val wantedAnilist = episode.anime.ids.anilist
-        val exact = mutableListOf<String>()
-        val scored = LinkedHashMap<String, Int>()
-        for (query in queries) {
-            val results = search(base, query)
-            for (r in results) {
-                val animeId = r.string("anime_id") ?: continue
-                val anilist = r.string("anilist_id")?.toIntOrNull()
-                if (anilist != null && anilist == wantedAnilist) {
-                    if (animeId !in exact) exact.add(animeId)
-                    continue
+        for (base in MIRRORS) {
+            val exact = mutableListOf<String>()
+            val scored = LinkedHashMap<String, Int>()
+            var answered = false
+            for (query in queries) {
+                val results = search(base, query) ?: break
+                answered = true
+                for (r in results) {
+                    val animeId = r.string("anime_id") ?: continue
+                    val anilist = r.string("anilist_id")?.toIntOrNull()
+                    if (anilist != null && anilist == wantedAnilist) {
+                        if (animeId !in exact) exact.add(animeId)
+                        continue
+                    }
+                    val names = titleNames(r["title"])
+                    val score = TitleMatcher.best(names, targets)
+                    val previous = scored[animeId] ?: 0
+                    if (score > previous) scored[animeId] = score
                 }
-                val names = titleNames(r["title"])
-                val score = TitleMatcher.best(names, targets)
-                val previous = scored[animeId] ?: 0
-                if (score > previous) scored[animeId] = score
+                if (exact.isNotEmpty()) break
             }
-            if (exact.isNotEmpty()) break
+            if (!answered) continue
+            val ordered = scored.entries
+                .filter { it.value >= MIN_SCORE }
+                .sortedByDescending { it.value }
+                .map { it.key }
+            return base to (exact + ordered).distinct().take(MAX_CANDIDATES)
         }
-        val ordered = scored.entries
-            .filter { it.value >= MIN_SCORE }
-            .sortedByDescending { it.value }
-            .map { it.key }
-        return (exact + ordered).distinct().take(MAX_CANDIDATES)
+        return null
     }
 
     private fun titleNames(element: JsonElement?): List<String> {
@@ -155,10 +155,12 @@ class ReAnimeSource : SourceExtension {
     private suspend fun search(
         base: String,
         query: String,
-    ): List<JsonObject> {
-        val res = get("$base/api/v1/search?q=${encode(query)}&limit=36&offset=0", apiHeaders(base, "$base/search"))
-        if (res.status !in 200..299) return emptyList()
-        val root = parseJson(res.body) as? JsonObject ?: return emptyList()
+    ): List<JsonObject>? {
+        val res =
+            runCatching { get("$base/api/v1/search?q=${encode(query)}&limit=36&offset=0", apiHeaders(base, "$base/search")) }
+                .getOrNull() ?: return null
+        if (res.status !in 200..299) return null
+        val root = parseJson(res.body) as? JsonObject ?: return null
         return (root["results"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
     }
 
@@ -265,16 +267,6 @@ class ReAnimeSource : SourceExtension {
             }.distinctBy { it.url }
     }
 
-    private suspend fun masterHeight(url: String): Int {
-        val res = runCatching { get(url, encDecHeaders()) }.getOrNull() ?: return DEFAULT_HEIGHT
-        if (res.status !in 200..299) return DEFAULT_HEIGHT
-        val heights = RESOLUTION.findAll(res.body).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
-        return heights.maxOrNull() ?: DEFAULT_HEIGHT
-    }
-
-
-
-
     // ============================== Plumbing ==============================
 
     private suspend fun postJson(
@@ -342,9 +334,6 @@ class ReAnimeSource : SourceExtension {
     private fun flixHeaders(): Map<String, String> =
         mapOf("Accept" to "*/*", "Origin" to FLIX_CLOUD, "Referer" to "$FLIX_CLOUD/")
 
-    private fun encDecHeaders(): Map<String, String> =
-        mapOf("Accept" to "*/*", "Origin" to FlixUrls.ENC_DEC_ORIGIN, "Referer" to "${FlixUrls.ENC_DEC_ORIGIN}/")
-
     private data class AnimeDetail(
         val anilistId: Int,
         val malId: Int,
@@ -375,6 +364,5 @@ class ReAnimeSource : SourceExtension {
         val HLS_SCRIPT = Regex("href=\"([^\"]*hls\\.js[^\"]*)\"")
         val XOR_MASK = Regex("for\\(var f=\\[(\\d{1,3}(?:,\\d{1,3}){15})]")
         val EMBED_DATA = Regex("type:\\s*\"data\",\\s*data:\\s*(\\{.*?\\})\\s*,\\s*uses:", RegexOption.DOT_MATCHES_ALL)
-        val RESOLUTION = Regex("RESOLUTION=\\d+x(\\d+)")
     }
 }
