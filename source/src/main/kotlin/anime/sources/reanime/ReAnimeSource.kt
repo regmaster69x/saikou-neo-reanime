@@ -48,20 +48,22 @@ class ReAnimeSource : SourceExtension {
         val titles = episode.anime.titles
         val targets = TitleMatcher.targets(titles.romaji, titles.english, titles.native, titles.synonyms)
         val base = pickBase() ?: return emptyList()
-        val animeId = findAnimeId(base, episode, targets) ?: return emptyList()
-        val detail = fetchDetail(base, animeId) ?: return emptyList()
-        val list = fetchFlixServers(base, detail, episode.number)
-        if (list.isEmpty()) return emptyList()
-        val sorted = list.sortedWith(compareBy({ if (it.edition == Edition.Sub) 0 else 1 }, { serverRank(it.name) }))
-        return sorted.map { s ->
-            Server(
-                id = s.dataLink,
-                name = s.name,
-                edition = s.edition,
-                runtime = null,
-                qualities = emptyList(),
-            )
+        for (animeId in findAnimeIds(base, episode, targets)) {
+            val detail = fetchDetail(base, animeId) ?: continue
+            val list = fetchFlixServers(base, detail, episode.number)
+            if (list.isEmpty()) continue
+            val sorted = list.sortedWith(compareBy({ if (it.edition == Edition.Sub) 0 else 1 }, { serverRank(it.name) }))
+            return sorted.map { s ->
+                Server(
+                    id = s.dataLink,
+                    name = s.name,
+                    edition = s.edition,
+                    runtime = null,
+                    qualities = emptyList(),
+                )
+            }
         }
+        return emptyList()
     }
 
     override suspend fun stream(server: Server): Stream {
@@ -112,28 +114,37 @@ class ReAnimeSource : SourceExtension {
         return null
     }
 
-    private suspend fun findAnimeId(
+    private suspend fun findAnimeIds(
         base: String,
         episode: Episode,
         targets: List<String>,
-    ): String? {
+    ): List<String> {
         val titles = episode.anime.titles
         val queries = TitleMatcher.queries(titles.romaji, titles.english, titles.synonyms)
         val wantedAnilist = episode.anime.ids.anilist
-        var best: Pair<Int, String>? = null
+        val exact = mutableListOf<String>()
+        val scored = LinkedHashMap<String, Int>()
         for (query in queries) {
             val results = search(base, query)
             for (r in results) {
                 val animeId = r.string("anime_id") ?: continue
                 val anilist = r.string("anilist_id")?.toIntOrNull()
-                if (anilist != null && anilist == wantedAnilist) return animeId
+                if (anilist != null && anilist == wantedAnilist) {
+                    if (animeId !in exact) exact.add(animeId)
+                    continue
+                }
                 val names = titleNames(r["title"])
                 val score = TitleMatcher.best(names, targets)
-                if (best == null || score > best.first) best = score to animeId
-                if (score >= 100) return animeId
+                val previous = scored[animeId] ?: 0
+                if (score > previous) scored[animeId] = score
             }
+            if (exact.isNotEmpty()) break
         }
-        return best?.takeIf { it.first >= MIN_SCORE }?.second
+        val ordered = scored.entries
+            .filter { it.value >= MIN_SCORE }
+            .sortedByDescending { it.value }
+            .map { it.key }
+        return (exact + ordered).distinct().take(MAX_CANDIDATES)
     }
 
     private fun titleNames(element: JsonElement?): List<String> {
@@ -352,6 +363,7 @@ class ReAnimeSource : SourceExtension {
         const val FLIX_CLOUD = FlixUrls.FLIX_CLOUD
         const val DEFAULT_HEIGHT = 1080
         const val MIN_SCORE = 50
+        const val MAX_CANDIDATES = 5
         const val DEC_ATTEMPTS = 6
         const val RETRY_DELAY_MS = 2500L
 
