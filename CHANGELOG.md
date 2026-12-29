@@ -1,8 +1,6 @@
 # Changes
 
-What's new in each version, newest first. Release copies the section for the
-version it releases into the release notes, so write it for people using the
-app.
+What's new in each version, newest first.
 
 ## 1.0.0
 
